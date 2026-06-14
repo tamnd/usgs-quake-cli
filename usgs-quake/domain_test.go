@@ -1,19 +1,16 @@
-package usgs-quake
+package usgsquake
 
 import (
 	"testing"
-
-	"github.com/tamnd/any-cli/kit"
 )
 
-// These tests are offline: they exercise the URI driver's pure string functions
-// and the host wiring (mint, body, resolve), which need no network. The client's
-// HTTP behaviour is covered in usgs-quake_test.go.
+// These tests are offline: they exercise the URI driver's pure string functions,
+// which need no network.
 
 func TestDomainInfo(t *testing.T) {
 	info := Domain{}.Info()
-	if info.Scheme != "usgs-quake" {
-		t.Errorf("Scheme = %q, want usgs-quake", info.Scheme)
+	if info.Scheme != "usgsquake" {
+		t.Errorf("Scheme = %q, want usgsquake", info.Scheme)
 	}
 	if len(info.Hosts) == 0 || info.Hosts[0] != Host {
 		t.Errorf("Hosts = %v, want [%s]", info.Hosts, Host)
@@ -24,10 +21,14 @@ func TestDomainInfo(t *testing.T) {
 }
 
 func TestClassify(t *testing.T) {
-	cases := []struct{ in, typ, id string }{
-		{"wiki/Go", "page", "wiki/Go"},
-		{"/about/", "page", "about"},
-		{"https://" + Host + "/team/contact", "page", "team/contact"},
+	cases := []struct {
+		in, typ, id string
+	}{
+		{"2023-01-01", "date", "2023-01-01"},
+		{"2024-06-14", "date", "2024-06-14"},
+		{"6.0", "magnitude", "6.0"},
+		{"5.5", "magnitude", "5.5"},
+		{"M7", "magnitude", "M7"},
 	}
 	for _, tc := range cases {
 		typ, id, err := Domain{}.Classify(tc.in)
@@ -38,39 +39,107 @@ func TestClassify(t *testing.T) {
 	}
 }
 
-func TestLocate(t *testing.T) {
-	got, err := Domain{}.Locate("page", "wiki/Go")
-	want := "https://" + Host + "/wiki/Go"
-	if err != nil || got != want {
-		t.Errorf("Locate = (%q, %v), want (%q, nil)", got, err, want)
+func TestClassifyEmpty(t *testing.T) {
+	_, _, err := Domain{}.Classify("")
+	if err == nil {
+		t.Error("Classify(\"\") should return error")
 	}
 }
 
-// TestHostWiring mounts the driver in a kit Host (the runtime ant drives) and
-// checks the round trip: a record mints to its URI, its body is readable, and a
-// bare id resolves back to the same URI. The init in domain.go registers the
-// domain, so kit.Open finds it.
-func TestHostWiring(t *testing.T) {
-	h, err := kit.Open()
+func TestLocate(t *testing.T) {
+	got, err := Domain{}.Locate("date", "2023-01-01")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Locate date: %v", err)
+	}
+	want := "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_day.geojson"
+	if got != want {
+		t.Errorf("Locate date = %q, want %q", got, want)
 	}
 
-	p := &Page{ID: "wiki/Go", URL: "https://" + Host + "/wiki/Go", Title: "Go", Body: "Go is a language."}
-	u, err := h.Mint(p)
+	got2, err := Domain{}.Locate("magnitude", "6.0")
 	if err != nil {
-		t.Fatalf("Mint: %v", err)
+		t.Fatalf("Locate magnitude: %v", err)
 	}
-	if want := "usgs-quake://page/wiki/Go"; u.String() != want {
-		t.Errorf("Mint = %q, want %q", u.String(), want)
+	if got2 == "" {
+		t.Error("Locate magnitude returned empty URL")
 	}
+}
 
-	if body, ok := h.Body(p); !ok || body == "" {
-		t.Errorf("Body = (%q, %v), want non-empty", body, ok)
+func TestLocateUnknownType(t *testing.T) {
+	_, err := Domain{}.Locate("unknown", "foo")
+	if err == nil {
+		t.Error("Locate unknown type should return error")
 	}
+}
 
-	got, err := h.ResolveOn("usgs-quake", "about")
-	if err != nil || got.String() != "usgs-quake://page/about" {
-		t.Errorf("ResolveOn = (%q, %v), want usgs-quake://page/about", got.String(), err)
+func TestParseFeatureCollection(t *testing.T) {
+	body := []byte(`{
+		"type":"FeatureCollection",
+		"metadata":{"generated":1721786732000,"count":1},
+		"features":[{
+			"type":"Feature",
+			"id":"us7000n4y0",
+			"properties":{
+				"place":"Auckland Islands",
+				"mag":6.0,
+				"time":1721786732000,
+				"updated":1721786800000,
+				"type":"earthquake",
+				"title":"M 6.0 - Auckland Islands",
+				"status":"reviewed",
+				"tsunami":0,
+				"sig":628,
+				"nst":45,
+				"dmin":0.12,
+				"rms":0.98,
+				"gap":32,
+				"magType":"mww",
+				"net":"us",
+				"code":"7000n4y0"
+			},
+			"geometry":{
+				"type":"Point",
+				"coordinates":[183.4,-50.2,10]
+			}
+		}]
+	}`)
+
+	quakes, err := parseFeatureCollection(body)
+	if err != nil {
+		t.Fatalf("parseFeatureCollection: %v", err)
+	}
+	if len(quakes) != 1 {
+		t.Fatalf("got %d quakes, want 1", len(quakes))
+	}
+	q := quakes[0]
+	if q.ID != "us7000n4y0" {
+		t.Errorf("ID = %q, want us7000n4y0", q.ID)
+	}
+	if q.Place != "Auckland Islands" {
+		t.Errorf("Place = %q, want Auckland Islands", q.Place)
+	}
+	if q.Magnitude != 6.0 {
+		t.Errorf("Magnitude = %v, want 6.0", q.Magnitude)
+	}
+	if q.Time != 1721786732000 {
+		t.Errorf("Time = %d, want 1721786732000", q.Time)
+	}
+	if q.Longitude != 183.4 {
+		t.Errorf("Longitude = %v, want 183.4", q.Longitude)
+	}
+	if q.Latitude != -50.2 {
+		t.Errorf("Latitude = %v, want -50.2", q.Latitude)
+	}
+	if q.Depth != 10 {
+		t.Errorf("Depth = %v, want 10", q.Depth)
+	}
+	if q.MagType != "mww" {
+		t.Errorf("MagType = %q, want mww", q.MagType)
+	}
+	if q.Net != "us" {
+		t.Errorf("Net = %q, want us", q.Net)
+	}
+	if q.Sig != 628 {
+		t.Errorf("Sig = %d, want 628", q.Sig)
 	}
 }

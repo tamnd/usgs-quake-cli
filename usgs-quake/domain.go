@@ -1,45 +1,36 @@
-package usgs-quake
+package usgsquake
 
 import (
 	"context"
-	"net/url"
+	"encoding/json"
+	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes usgs-quake as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
+// domain.go exposes the USGS Earthquake Hazards API as a kit Domain.
+// Import it blank to enable the driver in a multi-domain host:
 //
 //	import _ "github.com/tamnd/usgs-quake-cli/usgs-quake"
-//
-// exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// usgs-quake:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone usgs-quake binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
 func init() { kit.Register(Domain{}) }
 
-// Domain is the usgs-quake driver. It carries no state; the per-run client is
-// built by the factory Register hands kit.
+// Domain is the usgs-quake driver.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme and identity for this domain.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
-		Scheme: "usgs-quake",
+		Scheme: "usgsquake",
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
 			Binary: "usgs-quake",
-			Short:  "A command line for usgs-quake.",
-			Long: `A command line for usgs-quake.
+			Short:  "A command line for USGS earthquake data.",
+			Long: `A command line for the USGS Earthquake Hazards Program.
 
-usgs-quake reads public usgs-quake data over plain HTTPS, shapes it into
+usgs-quake reads public earthquake data over plain HTTPS, shapes it into
 clean records, and prints output that pipes into the rest of your tools. No API
 key, nothing to run alongside it.`,
 			Site: Host,
@@ -48,28 +39,26 @@ key, nothing to run alongside it.`,
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `usgs-quake page` and
-	// `ant get usgs-quake://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "feed",
+		Group:   "read",
+		List:    true,
+		Summary: "List recent earthquakes filtered by magnitude and date",
+	}, feedOp)
 
-	// List op: members of a page, the home of `usgs-quake links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// usgs-quake://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "count",
+		Group:   "read",
+		Single:  true,
+		Summary: "Count earthquakes matching the given filters",
+	}, countOp)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the client from the host-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
 	c := NewClient()
 	if cfg.UserAgent != "" {
@@ -88,86 +77,148 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 }
 
 // --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Client *Client `kit:"inject"`
+type feedInput struct {
+	MinMag    float64 `kit:"flag" help:"minimum magnitude" default:"5.0"`
+	StartTime string  `kit:"flag" help:"start date YYYY-MM-DD"`
+	EndTime   string  `kit:"flag" help:"end date YYYY-MM-DD"`
+	Limit     int     `kit:"flag,inherit" help:"max results" default:"20"`
+	OrderBy   string  `kit:"flag" help:"sort order: time|magnitude" default:"time"`
+	Client    *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
-	Client *Client `kit:"inject"`
+type countInput struct {
+	MinMag    float64 `kit:"flag" help:"minimum magnitude" default:"5.0"`
+	StartTime string  `kit:"flag" help:"start date YYYY-MM-DD" default:"2023-01-01"`
+	EndTime   string  `kit:"flag" help:"end date YYYY-MM-DD" default:"2023-12-31"`
+	Client    *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
-	if err != nil {
-		return mapErr(err)
+func feedOp(ctx context.Context, in feedInput, emit func(*Earthquake) error) error {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 20
 	}
-	return emit(p)
-}
+	u := fmt.Sprintf("%s/fdsnws/event/1/query?format=geojson&limit=%d&minmagnitude=%g&orderby=%s",
+		BaseURL, limit, in.MinMag, in.OrderBy)
+	if in.StartTime != "" {
+		u += "&starttime=" + in.StartTime
+	}
+	if in.EndTime != "" {
+		u += "&endtime=" + in.EndTime
+	}
 
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
+	body, err := in.Client.Get(ctx, u)
 	if err != nil {
-		return mapErr(err)
+		return err
 	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+
+	quakes, err := parseFeatureCollection(body)
+	if err != nil {
+		return err
+	}
+	for _, q := range quakes {
+		if err := emit(q); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
+func countOp(ctx context.Context, in countInput, emit func(*Count) error) error {
+	u := fmt.Sprintf("%s/fdsnws/event/1/count?minmagnitude=%g&starttime=%s&endtime=%s",
+		BaseURL, in.MinMag, in.StartTime, in.EndTime)
 
-// Classify turns any accepted input — a bare path or a full usgs-quake.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
-func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized usgs-quake reference: %q", input)
+	body, err := in.Client.Get(ctx, u)
+	if err != nil {
+		return err
 	}
-	return "page", id, nil
+
+	n, err := strconv.Atoi(strings.TrimSpace(string(body)))
+	if err != nil {
+		return fmt.Errorf("parse count: %w", err)
+	}
+	return emit(&Count{Count: n})
 }
 
-// Locate is the inverse: the live https URL for a (type, id).
+// --- wire decoding ---
+
+// featureCollection is the GeoJSON envelope returned by the USGS query endpoint.
+type featureCollection struct {
+	Features []struct {
+		ID         string `json:"id"`
+		Properties struct {
+			Place   string  `json:"place"`
+			Mag     float64 `json:"mag"`
+			Time    int64   `json:"time"`
+			Type    string  `json:"type"`
+			Status  string  `json:"status"`
+			Title   string  `json:"title"`
+			Sig     int     `json:"sig"`
+			MagType string  `json:"magType"`
+			Net     string  `json:"net"`
+		} `json:"properties"`
+		Geometry struct {
+			Coordinates []float64 `json:"coordinates"`
+		} `json:"geometry"`
+	} `json:"features"`
+}
+
+func parseFeatureCollection(body []byte) ([]*Earthquake, error) {
+	var fc featureCollection
+	if err := json.Unmarshal(body, &fc); err != nil {
+		return nil, fmt.Errorf("parse feed: %w", err)
+	}
+	out := make([]*Earthquake, 0, len(fc.Features))
+	for _, f := range fc.Features {
+		q := &Earthquake{
+			ID:        f.ID,
+			Place:     f.Properties.Place,
+			Magnitude: f.Properties.Mag,
+			Time:      f.Properties.Time,
+			Type:      f.Properties.Type,
+			Status:    f.Properties.Status,
+			Title:     f.Properties.Title,
+			Sig:       f.Properties.Sig,
+			MagType:   f.Properties.MagType,
+			Net:       f.Properties.Net,
+		}
+		if len(f.Geometry.Coordinates) >= 3 {
+			q.Longitude = f.Geometry.Coordinates[0]
+			q.Latitude = f.Geometry.Coordinates[1]
+			q.Depth = f.Geometry.Coordinates[2]
+		}
+		out = append(out, q)
+	}
+	return out, nil
+}
+
+// --- Resolver ---
+
+// Classify turns an input string into a (type, id) pair.
+// A YYYY-MM-DD date string maps to type "date"; everything else to "magnitude".
+func (Domain) Classify(input string) (uriType, id string, err error) {
+	input = strings.TrimSpace(input)
+	if input == "" {
+		return "", "", errs.Usage("empty usgs-quake reference")
+	}
+	// date-like: matches YYYY-MM-DD
+	if len(input) == 10 && input[4] == '-' && input[7] == '-' {
+		return "date", input, nil
+	}
+	return "magnitude", input, nil
+}
+
+// Locate returns the live URL for a (type, id) pair.
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
+	switch uriType {
+	case "date":
+		return "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_day.geojson", nil
+	case "magnitude":
+		return fmt.Sprintf("%s/fdsnws/event/1/query?format=geojson&minmagnitude=%s&orderby=time", BaseURL, id), nil
+	default:
 		return "", errs.Usage("usgs-quake has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
-}
-
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
-	}
-	return strings.Trim(input, "/")
-}
-
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
-func mapErr(err error) error {
-	return err
 }

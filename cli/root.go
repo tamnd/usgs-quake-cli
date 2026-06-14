@@ -4,7 +4,7 @@ package cli
 
 import (
 	"github.com/tamnd/any-cli/kit"
-	"github.com/tamnd/usgs-quake-cli/usgs-quake"
+	usgsquake "github.com/tamnd/usgs-quake-cli/usgs-quake"
 )
 
 // Build metadata, set via -ldflags at release time.
@@ -24,11 +24,11 @@ var (
 // appears here automatically. Reach for app.AddCommand only for a verb that does
 // not fit the emit-records shape, the way version does below.
 func NewApp() *kit.App {
-	id := usgs-quake.Domain{}.Info().Identity
+	id := usgsquake.Domain{}.Info().Identity
 	id.Version = Version
 
 	app := kit.New(id)
-	(usgs-quake.Domain{}).Register(app)
+	(usgsquake.Domain{}).Register(app)
 	app.AddCommand(newVersionCmd())
 	return app
 }
